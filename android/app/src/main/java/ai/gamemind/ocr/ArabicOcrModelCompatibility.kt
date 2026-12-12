@@ -25,70 +25,66 @@ object ArabicOcrModelCompatibility {
             "ملفات نماذج OCR العربي غير مكتملة"
         }
 
-        val environment = OrtEnvironment.getEnvironment()
-        val options = OrtSession.SessionOptions()
-        options.setIntraOpNumThreads(1)
-        var detectorSession: OrtSession? = null
-        var recognizerSession: OrtSession? = null
-        try {
-            detectorSession = environment.createSession(models.detector.absolutePath, options)
-            recognizerSession = environment.createSession(models.recognizer.absolutePath, options)
-
-            val detInput = tensorShape(detectorSession.inputInfo.values.firstOrNull()?.info, "مدخل الكاشف")
-            val detOutputEntry = detectorSession.outputInfo.entries.firstOrNull()
-                ?: error("نموذج كشف النص لا يحتوي على مخرج")
-            val detOutput = tensorShape(detOutputEntry.value.info, "مخرج الكاشف")
-
-            val recInput = tensorShape(recognizerSession.inputInfo.values.firstOrNull()?.info, "مدخل التعرّف")
-            val recOutputEntry = recognizerSession.outputInfo.entries.firstOrNull()
-                ?: error("نموذج التعرّف لا يحتوي على مخرج")
-            val recOutput = tensorShape(recOutputEntry.value.info, "مخرج التعرّف")
-
-            require(detInput.size == 4 && detInput[0].isBatchDim() &&
-                detInput[1] == 3L && detInput[2].isSpatialDim() && detInput[3].isSpatialDim()
-            ) {
-                "مدخل كاشف النص لا يطابق NCHW مع ثلاث قنوات"
-            }
-            require(detOutput.size == 4 && detOutput[0].isBatchDim() &&
-                detOutput[1] == 1L && detOutput[2].isSpatialDim() && detOutput[3].isSpatialDim()
-            ) {
-                "مخرج كاشف النص لا يطابق خريطة DB بالشكل [N,1,H,W]"
-            }
-            require(recInput.size == 4 && recInput[0].isBatchDim() &&
-                recInput[1] == 3L && recInput[2] == 48L && recInput[3].isSpatialDim()
-            ) {
-                "مدخل التعرّف لا يطابق [N,3,48,W] الخاص بنموذج PP-OCRv5"
-            }
-            require(recOutput.size == 3 && recOutput[0].isBatchDim() &&
-                recOutput[1].isSpatialDim() && recOutput[2].isSpatialDim()
-            ) {
-                "أول مخرج للتعرّف ليس CTC بالشكل [N,T,C]؛ لا يمكن استخدام محلّل SDK الحالي بأمان"
-            }
-            val characters = parseCharacterDictionary(models.configuration)
-            val expectedClasses = characters.size + 1 // CTC blank class at index zero.
-            require(recOutput[2] == -1L || recOutput[2] == expectedClasses.toLong()) {
-                "عدد فئات مخرج CTC لا يطابق قاموس العربية في inference.yml"
-            }
-
-            return Report(
-                detectorInput = detInput,
-                detectorOutput = detOutput,
-                recognizerInput = recInput,
-                recognizerOutput = recOutput,
-                recognizerOutputName = recOutputEntry.key,
-                characterCount = characters.size
-            )
-        } finally {
+        // Inspect one ONNX model at a time. Keeping both native sessions open
+        // together needlessly raises peak memory during installation.
+        fun inspectModel(file: java.io.File): Triple<List<Long>, List<Long>, String> {
+            val environment = OrtEnvironment.getEnvironment()
+            val options = OrtSession.SessionOptions()
+            options.setIntraOpNumThreads(1)
+            var session: OrtSession? = null
             try {
-                detectorSession?.close()
+                session = environment.createSession(file.absolutePath, options)
+                val input = tensorShape(session.inputInfo.values.firstOrNull()?.info, "مدخل النموذج")
+                val outputEntry = session.outputInfo.entries.firstOrNull()
+                    ?: error("نموذج OCR لا يحتوي على مخرج")
+                val output = tensorShape(outputEntry.value.info, "مخرج النموذج")
+                return Triple(input, output, outputEntry.key)
             } finally {
                 try {
-                    recognizerSession?.close()
+                    session?.close()
                 } finally {
                     options.close()
                 }
             }
         }
+
+        val (detInput, detOutput, _) = inspectModel(models.detector)
+        require(detInput.size == 4 && detInput[0].isBatchDim() &&
+            detInput[1] == 3L && detInput[2].isSpatialDim() && detInput[3].isSpatialDim()
+        ) {
+            "مدخل كاشف النص لا يطابق NCHW مع ثلاث قنوات"
+        }
+        require(detOutput.size == 4 && detOutput[0].isBatchDim() &&
+            detOutput[1] == 1L && detOutput[2].isSpatialDim() && detOutput[3].isSpatialDim()
+        ) {
+            "مخرج كاشف النص لا يطابق خريطة DB بالشكل [N,1,H,W]"
+        }
+
+        val (recInput, recOutput, recOutputName) = inspectModel(models.recognizer)
+        require(recInput.size == 4 && recInput[0].isBatchDim() &&
+            recInput[1] == 3L && recInput[2] == 48L && recInput[3].isSpatialDim()
+        ) {
+            "مدخل التعرّف لا يطابق [N,3,48,W] الخاص بنموذج PP-OCRv5"
+        }
+        require(recOutput.size == 3 && recOutput[0].isBatchDim() &&
+            recOutput[1].isSpatialDim() && recOutput[2].isSpatialDim()
+        ) {
+            "مخرج التعرّف ليس CTC بالشكل [N,T,C]؛ لا يمكن استخدام محلّل SDK الحالي بأمان"
+        }
+        val characters = parseCharacterDictionary(models.configuration)
+        val expectedClasses = characters.size + 1 // CTC blank class at index zero.
+        require(recOutput[2] == -1L || recOutput[2] == expectedClasses.toLong()) {
+            "عدد فئات مخرج CTC لا يطابق قاموس العربية في inference.yml"
+        }
+
+        return Report(
+            detectorInput = detInput,
+            detectorOutput = detOutput,
+            recognizerInput = recInput,
+            recognizerOutput = recOutput,
+            recognizerOutputName = recOutputName,
+            characterCount = characters.size
+        )
     }
 
     private fun Long.isBatchDim(): Boolean = this == -1L || this == 1L

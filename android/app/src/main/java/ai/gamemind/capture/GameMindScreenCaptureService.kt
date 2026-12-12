@@ -20,6 +20,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Base64
 import android.util.DisplayMetrics
 import android.view.Display
@@ -50,8 +51,14 @@ class GameMindScreenCaptureService : Service() {
     private var captureHeight = 0
     private var captureDensity = 0
 
+    private data class CapturedFrame(val jpeg: ByteArray, val capturedAtMs: Long)
+
     @Volatile
-    private var latestFrame: ByteArray? = null
+    private var latestFrame: CapturedFrame? = null
+
+    // JPEG encoding is intentionally capped; consumers only need the newest frame.
+    @Volatile
+    private var lastFrameEncodeAtMs = 0L
 
     private val displayManager by lazy {
         getSystemService(DISPLAY_SERVICE) as DisplayManager
@@ -63,7 +70,15 @@ class GameMindScreenCaptureService : Service() {
 
         override fun onDisplayChanged(displayId: Int) {
             if (displayId != Display.DEFAULT_DISPLAY || projection == null) return
-            val metrics = readDisplayMetrics() ?: return
+            // Revoke permission for further gestures as soon as the display geometry changes.
+            // A gesture already accepted by Android may finish; no replacement gesture is queued.
+            ai.gamemind.input.GameMindInputAccessibilityService.disarmActiveService()
+            latestFrame = null
+            lastFrameEncodeAtMs = 0L
+            val metrics = readDisplayMetrics() ?: run {
+                stopCapture()
+                return
+            }
             resizeCapture(metrics.widthPixels, metrics.heightPixels, metrics.densityDpi)
         }
     }
@@ -81,6 +96,8 @@ class GameMindScreenCaptureService : Service() {
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
         val resultData = intent?.getParcelableExtraCompat<Intent>(EXTRA_RESULT_DATA)
         if (resultData == null || resultCode != Activity.RESULT_OK) {
+            ai.gamemind.input.GameMindInputAccessibilityService.disarmActiveService()
+            stopCapture()
             stopSelf()
             return START_NOT_STICKY
         }
@@ -117,6 +134,7 @@ class GameMindScreenCaptureService : Service() {
         try {
             startProjection(resultCode, resultData)
         } catch (_: Exception) {
+            ai.gamemind.input.GameMindInputAccessibilityService.disarmActiveService()
             stopCapture()
             stopSelf()
         }
@@ -140,6 +158,8 @@ class GameMindScreenCaptureService : Service() {
         projection = activeProjection
         activeProjection.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
+                // Android revoked screen sharing; revoke native input before cleanup.
+                ai.gamemind.input.GameMindInputAccessibilityService.disarmActiveService()
                 projection = null
                 stopCapture()
                 stopSelf()
@@ -187,13 +207,22 @@ class GameMindScreenCaptureService : Service() {
             return
         }
 
+        // Invalidate the old reader before any replacement work. If resize fails,
+        // callbacks from the old surface must never republish mismatched geometry.
+        latestFrame = null
+        lastFrameEncodeAtMs = 0L
+        val previous = imageReader
+        imageReader = null
         val replacement = try {
             createImageReader(safeWidth, safeHeight)
         } catch (_: Exception) {
+            ai.gamemind.input.GameMindInputAccessibilityService.disarmActiveService()
+            previous?.setOnImageAvailableListener(null, null)
+            previous?.close()
+            stopCapture()
             return
         }
 
-        val previous = imageReader
         try {
             virtualDisplay?.resize(safeWidth, safeHeight, density)
             virtualDisplay?.setSurface(replacement.surface)
@@ -204,20 +233,29 @@ class GameMindScreenCaptureService : Service() {
 
             previous?.setOnImageAvailableListener(null, null)
             previous?.close()
-            latestFrame = null
         } catch (_: Exception) {
+            ai.gamemind.input.GameMindInputAccessibilityService.disarmActiveService()
             replacement.setOnImageAvailableListener(null, null)
             replacement.close()
+            previous?.setOnImageAvailableListener(null, null)
+            previous?.close()
+            stopCapture()
         }
     }
 
     private fun createImageReader(width: Int, height: Int): ImageReader {
         return ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2).also { reader ->
             reader.setOnImageAvailableListener({ source ->
+                // Ignore callbacks queued by an ImageReader that was replaced during rotation.
+                if (source !== imageReader) return@setOnImageAvailableListener
                 val image = source.acquireLatestImage() ?: return@setOnImageAvailableListener
                 var padded: Bitmap? = null
                 var frame: Bitmap? = null
                 try {
+                    val captureStartedAtMs = SystemClock.elapsedRealtime()
+                    if (captureStartedAtMs - lastFrameEncodeAtMs < MIN_FRAME_INTERVAL_MS) {
+                        return@setOnImageAvailableListener
+                    }
                     val plane = image.planes.firstOrNull() ?: return@setOnImageAvailableListener
                     val buffer: ByteBuffer = plane.buffer
                     val pixelStride = plane.pixelStride
@@ -236,7 +274,14 @@ class GameMindScreenCaptureService : Service() {
                     frame = croppedFrame
                     val output = ByteArrayOutputStream()
                     croppedFrame.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, output)
-                    latestFrame = output.toByteArray()
+                    // Re-check ownership before publishing; never resurrect a frame from an old reader.
+                    if (source === imageReader) {
+                        val capturedAtMs = SystemClock.elapsedRealtime()
+                        synchronized(this@GameMindScreenCaptureService) {
+                            latestFrame = CapturedFrame(output.toByteArray(), capturedAtMs)
+                            lastFrameEncodeAtMs = capturedAtMs
+                        }
+                    }
                 } catch (_: Exception) {
                     // A malformed/transient frame is ignored; the next frame may succeed.
                 } finally {
@@ -248,12 +293,73 @@ class GameMindScreenCaptureService : Service() {
         }
     }
 
-    /** Returns the newest frame as base64 JPEG, or null before the first frame. */
-    fun latestFrameBase64(): String? =
-        latestFrame?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
+    /**
+     * Returns an atomic snapshot so OCR can report the exact source frame timestamp.
+     * A paused/stalled projection must not feed an old screen as if it were current.
+     */
+    fun latestFrameSnapshot(): Pair<String, Long>? {
+        val frame = latestFrame ?: return null
+        if (SystemClock.elapsedRealtime() - frame.capturedAtMs > MAX_FRAME_AGE_MS) {
+            invalidateStaleFrame(frame)
+            return null
+        }
+        return Base64.encodeToString(frame.jpeg, Base64.NO_WRAP) to frame.capturedAtMs
+    }
+
+    /**
+     * Immutable-by-contract JPEG snapshot for native vision consumers.
+     * The byte array is owned by the capture service and must not be modified.
+     * This avoids a Base64 round-trip through the WebView for native OpenCV work.
+     */
+    data class NativeJpegFrameSnapshot internal constructor(
+        val jpeg: ByteArray,
+        val capturedAtMs: Long,
+    )
+
+    fun latestNativeJpegFrameSnapshot(): NativeJpegFrameSnapshot? {
+        val frame = latestFrame ?: return null
+        if (SystemClock.elapsedRealtime() - frame.capturedAtMs > MAX_FRAME_AGE_MS) {
+            invalidateStaleFrame(frame)
+            return null
+        }
+        return NativeJpegFrameSnapshot(frame.jpeg, frame.capturedAtMs)
+    }
+
+    /**
+     * A stale frame is a loss of live visual supervision. Revoke gameplay input
+     * once, atomically with the frame identity check, so a delayed reader cannot
+     * disarm a newer frame that has already replaced it.
+     */
+    private fun invalidateStaleFrame(frame: CapturedFrame) {
+        synchronized(this) {
+            if (latestFrame === frame &&
+                SystemClock.elapsedRealtime() - frame.capturedAtMs > MAX_FRAME_AGE_MS
+            ) {
+                latestFrame = null
+                ai.gamemind.input.GameMindInputAccessibilityService.disarmActiveService()
+            }
+        }
+    }
+
+    /** Fresh native-frame timestamp without encoding a Base64 copy for WebView. */
+    fun latestNativeFrameCapturedAtMs(): Long? =
+        latestNativeJpegFrameSnapshot()?.capturedAtMs
+
+    /** Read-only health check; unlike latestFrameSnapshot(), this never invalidates state or disarms input. */
+    fun hasFreshFrameForDiagnostics(): Boolean {
+        val frame = latestFrame ?: return false
+        return SystemClock.elapsedRealtime() - frame.capturedAtMs <= MAX_FRAME_AGE_MS
+    }
+
+    /** Latest consented screen frame as base64 JPEG; null until a frame is captured. */
+    fun latestFrameBase64(): String? = latestFrameSnapshot()?.first
+
+    /** Monotonic capture time for the currently valid frame, or null when stale. */
+    fun latestFrameCapturedAtMs(): Long? = latestFrameSnapshot()?.second
 
     fun stopCapture() {
         latestFrame = null
+        lastFrameEncodeAtMs = 0L
         if (displayListenerRegistered) {
             displayManager.unregisterDisplayListener(displayListener)
             displayListenerRegistered = false
@@ -282,6 +388,8 @@ class GameMindScreenCaptureService : Service() {
     }
 
     override fun onDestroy() {
+        // Service teardown must never leave gameplay input armed.
+        ai.gamemind.input.GameMindInputAccessibilityService.disarmActiveService()
         stopCapture()
         super.onDestroy()
     }
@@ -313,5 +421,7 @@ class GameMindScreenCaptureService : Service() {
         private const val NOTIFICATION_ID = 4102
         private const val ACTION_STOP_CAPTURE = "ai.gamemind.action.STOP_CAPTURE"
         private const val JPEG_QUALITY = 55
+        private const val MIN_FRAME_INTERVAL_MS = 100L
+        private const val MAX_FRAME_AGE_MS = 2_000L
     }
 }

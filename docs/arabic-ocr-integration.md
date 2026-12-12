@@ -139,3 +139,49 @@ The source implementation has progressed since the earlier status text in this d
 - The user must explicitly request installation and select the Arabic backend. No model download starts automatically.
 
 This is source-level integration, not completed device validation. Actual inference accuracy, image orientation, RAM/thermal use, and complete screen-to-agent behavior remain unverified on the target phone. Do not mark Arabic OCR as device-tested or fully operational yet.
+
+## Live OCR dialogue dictionary bridge (2026-12-08)
+
+- Added `core/genshin-live-ocr-translation.js` as a pure adapter between normalized OCR output and the existing local `dialogue` translation namespace.
+- Each recognized line is looked up by its exact visible source text through the existing translation-store `translate(namespace, key, fallback)` contract.
+- Unknown lines remain unchanged; this component does not fabricate translations or call a network translation service.
+- OCR geometry, provider name, script and text-order metadata are preserved, while the result reports translated and untranslated line counts.
+- Regression tests cover exact matches, unknown-text preservation, malformed inputs, empty lines and preservation of normalized boxes.
+- This is a tested-source candidate for the next UI wiring step, not yet connected to a live overlay in the app. It requires real imported dialogue entries to show translated game text. No APK or device test has been performed.
+
+
+## Live OCR dictionary wiring update (2026-12-08)
+
+This section supersedes the earlier statement above that the dictionary bridge was not yet connected to the application OCR path.
+
+- `index.html` now loads `core/genshin-live-ocr-translation.js` after the localization import UI.
+- The Genshin screen OCR callback now applies exact `dialogue` namespace lookups before returning OCR results to both the gameplay agent and `window.recognizeGameMindScreen()`.
+- The adapter preserves normalized text boxes and provider metadata, so this change does not replace the OCR provider or change the existing calibrated interaction geometry.
+- Unknown lines remain in their original language until a matching, authorized dialogue dictionary entry is imported. No machine-generated guess or network translation is introduced.
+- Added a wiring regression test checking script load order and both OCR call paths.
+
+The code is now connected to the OCR result path, but this is not a rendered floating overlay: no on-screen translated subtitle panel has been implemented or device-tested. The dictionary still needs real authorized Arabic dialogue entries. CI has not reported a run for the latest commit, so these new tests are not yet confirmed passing. No APK has been built.
+
+
+## In-app dialogue translation panel (2026-12-08)
+
+- Added `core/genshin-live-ocr-overlay.js` and a manual "read screen and translate" panel to the Genshin page.
+- The panel calls the existing `recognizeGameMindScreen()` path, which already applies exact dictionary lookups, then displays each recognized source line beside its Arabic dictionary match when available.
+- Unmatched lines remain visible in their source language and are explicitly marked as untranslated. OCR text is inserted with `textContent`, not interpreted as HTML.
+- The panel can be hidden and does not alter screen capture, OCR backend selection, voice/TTS, or calibrated game controls.
+- Scope limitation: this is an in-app panel in the Game-Mind-Al interface. It is not an Android system-level overlay over the separate Genshin app; that requires a separately permissioned Android overlay implementation and device validation.
+- Automated wiring checks were added. Android runtime, live capture and actual game dialogue display remain untested on a device.
+
+## نافذة ترجمة Android العائمة
+
+أضيفت خدمة Android أصلية `GenshinTranslationOverlayService` لعرض النص الأصلي والترجمة التي استخرجها OCR داخل نافذة فوق التطبيقات. لا تبدأ الخدمة تلقائياً: يضغط المستخدم زر «عرض الترجمة فوق اللعبة» داخل لوحة OCR، ثم يمنح إذن «الظهور فوق التطبيقات» من إعدادات Android عند الحاجة، ويضغط الزر مرة أخرى. يمكن إغلاق النافذة من زر الإغلاق داخلها.
+
+ضوابط التنفيذ:
+- الخدمة غير مُصدّرة للتطبيقات الأخرى، وتتحقق من `Settings.canDrawOverlays` قبل العرض.
+- لا تلتقط الشاشة ولا تقرأ محتوى التطبيقات بنفسها؛ تستقبل فقط النص الذي مرّره المستخدم من لوحة OCR داخل Game-Mind-Al.
+- لا تُعرض الترجمة إلا عند ضغط المستخدم على الزر، ولا يتم تشغيلها عند بدء OCR تلقائياً.
+- النص محدود الطول ويُعرض عبر عناصر Android النصية، لا عبر HTML.
+- الأسطر التي لا تطابق قاموس الترجمة تُوسم «غير مترجم» ولا تُقدّم على أنها ترجمة عربية.
+- إذن الظهور فوق التطبيقات منفصل عن إذن التقاط الشاشة؛ يظل التقاط الشاشة خاضعاً لموافقة Android المستقلة.
+
+لم يُجر اختبار فعلي على هاتف Android بعد، ولم يُبنَ APK. يلزم نجاح فحص Kotlin/Android CI وتجربة الإذن والظهور والإغلاق على الجهاز قبل اعتبار الميزة مكتملة.

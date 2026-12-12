@@ -37,7 +37,14 @@ class PaddleArabicOcrBackend(
     private val mutex = Mutex()
     private val closed = AtomicBoolean(false)
     private val maxImagePixels = 16_000_000L
+    // OCR is serialized by mutex; keep no extra full-resolution bitmap queued.
+    private val maxPendingRecognitions = 1
+    private val pendingRecognitions = java.util.concurrent.atomic.AtomicInteger(0)
     private var engine: PaddleOCR? = null
+
+    init {
+        ArabicOcrModelInstaller.retain(models)
+    }
 
     override fun recognize(
         bitmap: Bitmap,
@@ -56,34 +63,60 @@ class PaddleArabicOcrBackend(
             onFailure(IllegalArgumentException("صورة OCR فارغة أو تتجاوز حد البكسلات"))
             return
         }
-        val job = scope.launch {
-            try {
-                val result = mutex.withLock {
-                    check(!closed.get()) { "Arabic OCR backend is closed" }
-                    val ocr = engine ?: run {
-                        check(OpenCVUtils.init(appContext)) { "تعذر تهيئة OpenCV لمحرك OCR العربي" }
-                        PaddleOCR.create(
-                            appContext,
-                            PaddleOCRConfig(recBatchSize = 1),
-                            EngineConfig(numThreads = 2),
-                            models.detector.absolutePath,
-                            models.recognizer.absolutePath,
-                            models.configuration.absolutePath
-                        ).also { engine = it }
-                    }
-                    ocr.recognize(bitmap)
-                }
-                onSuccess(toGameMindResult(result, bitmap.width, bitmap.height))
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                onFailure(error)
-            } finally {
-                if (!bitmap.isRecycled) bitmap.recycle()
-            }
+        val pending = pendingRecognitions.incrementAndGet()
+        if (pending > maxPendingRecognitions) {
+            pendingRecognitions.decrementAndGet()
+            if (!bitmap.isRecycled) bitmap.recycle()
+            onFailure(IllegalStateException("طابور OCR مشغول؛ أعد المحاولة بعد قليل"))
+            return
         }
-        // Also recycle when cancellation happens before a queued coroutine starts.
-        job.invokeOnCompletion {
+        val callbackDelivered = AtomicBoolean(false)
+        fun deliverFailure(error: Exception) {
+            if (callbackDelivered.compareAndSet(false, true)) onFailure(error)
+        }
+        val job = try {
+            scope.launch {
+                try {
+                    val result = mutex.withLock {
+                        check(!closed.get()) { "Arabic OCR backend is closed" }
+                        val ocr = engine ?: run {
+                            check(OpenCVUtils.init(appContext)) { "تعذر تهيئة OpenCV لمحرك OCR العربي" }
+                            PaddleOCR.create(
+                                appContext,
+                                PaddleOCRConfig(recBatchSize = 1),
+                                EngineConfig(numThreads = 2),
+                                models.detector.absolutePath,
+                                models.recognizer.absolutePath,
+                                models.configuration.absolutePath
+                            ).also { engine = it }
+                        }
+                        ocr.recognize(bitmap)
+                    }
+                    val gameMindResult = toGameMindResult(result, bitmap.width, bitmap.height)
+                    if (callbackDelivered.compareAndSet(false, true)) {
+                        onSuccess(gameMindResult)
+                    }
+                } catch (cancelled: CancellationException) {
+                    deliverFailure(IllegalStateException("تم إلغاء تحليل OCR", cancelled))
+                    throw cancelled
+                } catch (error: Exception) {
+                    deliverFailure(error)
+                } finally {
+                    if (!bitmap.isRecycled) bitmap.recycle()
+                }
+            }
+        } catch (error: Exception) {
+            pendingRecognitions.decrementAndGet()
+            if (!bitmap.isRecycled) bitmap.recycle()
+            deliverFailure(error)
+            return
+        }
+        // Also handle cancellation before the queued coroutine starts.
+        job.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                deliverFailure(IllegalStateException("تم إلغاء تحليل OCR", cause))
+            }
+            pendingRecognitions.decrementAndGet()
             if (!bitmap.isRecycled) bitmap.recycle()
         }
     }
@@ -125,11 +158,19 @@ class PaddleArabicOcrBackend(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         scope.launch {
-            mutex.withLock {
-                engine?.release()
-                engine = null
+            var engineReleased = false
+            try {
+                mutex.withLock {
+                    engine?.release()
+                    engine = null
+                    engineReleased = true
+                }
+            } finally {
+                // If native release fails, keep the lease rather than risk
+                // deleting model files that an engine may still be using.
+                if (engineReleased) ArabicOcrModelInstaller.release(models)
+                scope.cancel()
             }
-            scope.cancel()
         }
     }
 }

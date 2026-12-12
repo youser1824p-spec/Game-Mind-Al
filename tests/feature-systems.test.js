@@ -42,14 +42,14 @@ test('فشل تسجيل الموافقة لا يعلق التحديث في حا�
 test('التحديث الجاري اعتماده يبقى محفوظاً؛ واستعادته تعيده إلى انتظار التحقق لا إلى التطبيق',async()=>{let release;const gate=new Promise(resolve=>{release=resolve});const first=createUpdateLab({verify:async()=>true,apply:async()=>{await gate;}});first.stage({id:'approval-crash-safe',version:'4',source:'https://example.org/update',sha256:'a'.repeat(64),payload:'safe payload'});await first.verify('approval-crash-safe');const pending=first.approveAndApply('approval-crash-safe',true);assert.equal(first.get('approval-crash-safe').state,STATES.APPROVED);const saved=first.exportPending();assert.equal(saved.some(x=>x.id==='approval-crash-safe'),true);const second=createUpdateLab({verify:async()=>true,apply:async()=>{throw new Error('must not auto-apply');}});assert.equal(second.restorePending(saved),1);assert.equal(second.get('approval-crash-safe').state,STATES.STAGED);assert.equal(second.get('approval-crash-safe').busy,false);release();await pending;});
 
 test('سحب إذن الميكروفون يلغي التسجيل أو يتلف النص المعلق ولا يسمح بإرساله',async()=>{
- let submitted=[];let stopped=0;
- const v=createVoiceSession({captureStop:async()=>{stopped++;},submitConfirmedText:async text=>submitted.push(text)});
+ let submitted=[];let stopped=0;let cancelled=0;
+ const v=createVoiceSession({captureStop:async()=>{stopped++;},captureCancel:async()=>{cancelled++;},submitConfirmedText:async text=>submitted.push(text)});
  await v.grantPermission(true);await v.pressToTalk();await v.release();v.receiveTranscript('نص خاص');
  await v.grantPermission(false);
  assert.equal(v.snapshot().state,VOICE_STATE.IDLE);assert.equal(v.snapshot().transcript,'');
  await assert.rejects(()=>v.confirmTranscript(true),/إذن/);assert.deepEqual(submitted,[]);
  await v.grantPermission(true);await v.pressToTalk();await v.grantPermission(false);
- assert.equal(v.snapshot().state,VOICE_STATE.IDLE);assert.equal(v.snapshot().transcript,'');assert.equal(stopped,2);
+ assert.equal(v.snapshot().state,VOICE_STATE.IDLE);assert.equal(v.snapshot().transcript,'');assert.equal(stopped,1);assert.equal(cancelled,1);
 });
 
 test('مختبر التحديثات لا يقبل الرفض دون موافقة صريحة ويمنع رفض عملية مشغولة',async()=>{

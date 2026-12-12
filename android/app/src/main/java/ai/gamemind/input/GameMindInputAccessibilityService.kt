@@ -1,6 +1,7 @@
 package ai.gamemind.input
 
 import android.accessibilityservice.AccessibilityService
+import android.content.Intent
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
 import android.graphics.Rect
@@ -10,6 +11,8 @@ import org.json.JSONObject
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * User-enabled gesture provider.
@@ -18,9 +21,36 @@ import android.view.accessibility.AccessibilityEvent
  * accessibility window. The service is never enabled programmatically.
  */
 class GameMindInputAccessibilityService : AccessibilityService() {
+
     override fun onServiceConnected() {
         super.onServiceConnected()
-        activeService = this
+        // A newly connected service never inherits a package armed by an older
+        // service instance or accessibility session.
+        synchronized(gestureLock) {
+            targetGamePackage = null
+            activeService = this
+            if (!gestureInFlight.get()) lastGestureOutcome.set("idle")
+        }
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        synchronized(gestureLock) {
+            if (activeService === this) {
+                targetGamePackage = null
+                activeService = null
+                if (!gestureInFlight.get()) lastGestureOutcome.set("service_unavailable")
+            }
+        }
+        return super.onUnbind(intent)
+    }
+
+    override fun onRebind(intent: Intent?) {
+        super.onRebind(intent)
+        synchronized(gestureLock) {
+            targetGamePackage = null
+            activeService = this
+            if (!gestureInFlight.get()) lastGestureOutcome.set("idle")
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
@@ -30,8 +60,13 @@ class GameMindInputAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
-        disarm()
-        if (activeService === this) activeService = null
+        synchronized(gestureLock) {
+            if (activeService === this) {
+                targetGamePackage = null
+                activeService = null
+                if (!gestureInFlight.get()) lastGestureOutcome.set("service_unavailable")
+            }
+        }
         super.onDestroy()
     }
 
@@ -41,7 +76,7 @@ class GameMindInputAccessibilityService : AccessibilityService() {
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, TAP_DURATION_MS))
             .build()
-        return dispatchGesture(gesture, null, null)
+        return dispatchGestureGuarded(gesture)
     }
 
     fun swipe(
@@ -64,8 +99,72 @@ class GameMindInputAccessibilityService : AccessibilityService() {
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, safeDuration))
             .build()
-        return dispatchGesture(gesture, null, null)
+        return dispatchGestureGuarded(gesture)
     }
+
+    /**
+     * Android cancels an in-progress gesture when another is dispatched.
+     * Serialize gestures so a later action cannot silently interrupt an earlier one.
+     */
+    /** Dispatches movement and camera drags together as two pointers in one gesture. */
+    fun multiSwipe(
+        moveStartX: Float, moveStartY: Float, moveEndX: Float, moveEndY: Float,
+        cameraStartX: Float, cameraStartY: Float, cameraEndX: Float, cameraEndY: Float,
+        durationMs: Long
+    ): Boolean {
+        if (!isTargetGameActive()) return false
+        if (!isInsideScreen(moveStartX, moveStartY) || !isInsideScreen(moveEndX, moveEndY) ||
+            !isInsideScreen(cameraStartX, cameraStartY) || !isInsideScreen(cameraEndX, cameraEndY)
+        ) return false
+
+        val safeDuration = durationMs.coerceIn(MIN_SWIPE_DURATION_MS, MAX_MULTI_SWIPE_DURATION_MS)
+        val movePath = Path().apply { moveTo(moveStartX, moveStartY); lineTo(moveEndX, moveEndY) }
+        val cameraPath = Path().apply { moveTo(cameraStartX, cameraStartY); lineTo(cameraEndX, cameraEndY) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(movePath, 0, safeDuration))
+            .addStroke(GestureDescription.StrokeDescription(cameraPath, 0, safeDuration))
+            .build()
+        return dispatchGestureGuarded(gesture)
+    }
+
+    private fun dispatchGestureGuarded(gesture: GestureDescription): Boolean =
+        synchronized(gestureLock) {
+            if (!isTargetGameActive() || !gestureInFlight.compareAndSet(false, true)) {
+                return@synchronized false
+            }
+            lastGestureOutcome.set("pending")
+            val accepted = try {
+                dispatchGesture(gesture, object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        synchronized(gestureLock) {
+                            lastGestureOutcome.set("completed")
+                            gestureInFlight.set(false)
+                        }
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        synchronized(gestureLock) {
+                            // A cancelled gesture invalidates the current input grant.
+                            // Require an explicit re-arm before any later action can run.
+                            targetGamePackage = null
+                            lastGestureOutcome.set("cancelled")
+                            gestureInFlight.set(false)
+                        }
+                    }
+                }, null)
+            } catch (_: RuntimeException) {
+                gestureInFlight.set(false)
+                false
+            }
+            if (!accepted) {
+                // Android did not accept the gesture. Revoke the grant so a queued
+                // follow-up action cannot run under the same stale authorization.
+                targetGamePackage = null
+                lastGestureOutcome.set("rejected")
+                gestureInFlight.set(false)
+            }
+            accepted
+        }
 
     private fun isTargetGameActive(): Boolean {
         val expected = targetGamePackage ?: return false
@@ -210,13 +309,21 @@ class GameMindInputAccessibilityService : AccessibilityService() {
     }
 
     fun disarm() {
-        targetGamePackage = null
+        synchronized(gestureLock) {
+            targetGamePackage = null
+        }
     }
 
     companion object {
+        // Shared across AccessibilityService instances so reconnect cannot forget
+        // an accepted gesture or dispatch a second gesture before its callback.
+        private val gestureLock = Any()
+        private val gestureInFlight = AtomicBoolean(false)
+        private val lastGestureOutcome = AtomicReference("service_unavailable")
         private const val TAP_DURATION_MS = 55L
         private const val MIN_SWIPE_DURATION_MS = 100L
         private const val MAX_SWIPE_DURATION_MS = 1000L
+        private const val MAX_MULTI_SWIPE_DURATION_MS = 1000L
         private const val MAX_ACCESSIBILITY_NODES = 80
         private const val MAX_ACCESSIBILITY_DEPTH = 10
         private const val MAX_NODE_TEXT_CHARS = 160
@@ -230,13 +337,25 @@ class GameMindInputAccessibilityService : AccessibilityService() {
         /** Arms input for one package chosen by the user; call only after explicit selection. */
         fun armForPackage(packageName: String): Boolean {
             if (!PACKAGE_NAME.matches(packageName)) return false
-            if (activeService == null) return false
-            targetGamePackage = packageName
-            return true
+            val service = activeService ?: return false
+            return synchronized(gestureLock) {
+                if (activeService !== service) return@synchronized false
+                // Never transfer the input grant while an accepted gesture may
+                // still be executing against the previously active game window.
+                if (gestureInFlight.get()) {
+                    targetGamePackage = null
+                    return@synchronized false
+                }
+                targetGamePackage = packageName
+                true
+            }
         }
 
         /** Reports service availability without arming input. */
         fun isServiceConnected(): Boolean = activeService != null
+
+        /** Read-only lifecycle outcome of the most recently submitted gesture. */
+        fun getActiveGestureOutcome(): String = lastGestureOutcome.get()
 
         /** True only when the selected package is armed and is the active accessibility window. */
         fun isTargetGameActive(packageName: String): Boolean {
@@ -245,7 +364,12 @@ class GameMindInputAccessibilityService : AccessibilityService() {
         }
 
         fun disarmActiveService() {
-            activeService?.disarm()
+            val service = activeService
+            if (service != null) {
+                service.disarm()
+            } else {
+                targetGamePackage = null
+            }
         }
 
         /** Read-only semantic snapshot; returns JSON and never arms the service. */
@@ -270,6 +394,15 @@ class GameMindInputAccessibilityService : AccessibilityService() {
             durationMs: Long
         ): Boolean = activeService?.swipe(
             startX, startY, endX, endY, durationMs
+        ) ?: false
+
+        fun multiSwipeActiveGame(
+            moveStartX: Float, moveStartY: Float, moveEndX: Float, moveEndY: Float,
+            cameraStartX: Float, cameraStartY: Float, cameraEndX: Float, cameraEndY: Float,
+            durationMs: Long
+        ): Boolean = activeService?.multiSwipe(
+            moveStartX, moveStartY, moveEndX, moveEndY,
+            cameraStartX, cameraStartY, cameraEndX, cameraEndY, durationMs
         ) ?: false
 
         private val PACKAGE_NAME = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")

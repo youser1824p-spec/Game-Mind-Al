@@ -1,7 +1,7 @@
 name: Node tests
 on:
   push:
-    branches: [main]
+    branches: [main, feature/genshin-map-catalog-import]
   pull_request:
     branches: [main]
 concurrency:

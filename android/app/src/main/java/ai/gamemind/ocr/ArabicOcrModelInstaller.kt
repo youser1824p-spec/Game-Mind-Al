@@ -59,22 +59,84 @@ object ArabicOcrModelInstaller {
         maxBytes = 16L * 1024L
     )
 
-    suspend fun install(context: Context): InstalledModels = withContext(Dispatchers.IO) {
-        val directory = File(context.applicationContext.filesDir, "ocr/paddle-arabic").apply {
+    // In-process leases protect model files while a native OCR backend may
+    // still have an initialized engine or an accepted recognition in flight.
+    private val bundleLeaseLock = Any()
+    private val bundleLeaseCounts = mutableMapOf<String, Int>()
+    private var latestBundleDirectory: String? = null
+
+    fun retain(models: InstalledModels) {
+        synchronized(bundleLeaseLock) {
+            val key = models.detector.parentFile.canonicalPath
+            bundleLeaseCounts[key] = (bundleLeaseCounts[key] ?: 0) + 1
+        }
+    }
+
+    fun release(models: InstalledModels) {
+        synchronized(bundleLeaseLock) {
+            val key = models.detector.parentFile.canonicalPath
+            val count = bundleLeaseCounts[key] ?: return
+            if (count <= 1) bundleLeaseCounts.remove(key)
+            else bundleLeaseCounts[key] = count - 1
+            cleanupUnusedBundlesLocked(models.detector.parentFile.parentFile)
+        }
+    }
+
+    private fun cleanupUnusedBundlesLocked(root: File) {
+        root.listFiles()?.forEach { directory ->
+            if (!directory.isDirectory || !directory.name.startsWith("bundle-")) return@forEach
+            val key = runCatching { directory.canonicalPath }.getOrNull() ?: return@forEach
+            if (key == latestBundleDirectory || (bundleLeaseCounts[key] ?: 0) > 0) return@forEach
+            // Cleanup is best-effort; never fail a valid installation or OCR close.
+            runCatching { directory.deleteRecursively() }
+        }
+    }
+
+    suspend fun install(
+        context: Context,
+        isCurrent: () -> Boolean = { true }
+    ): InstalledModels = withContext(Dispatchers.IO) {
+        suspend fun ensureCurrent() {
+            currentCoroutineContext().ensureActive()
+            check(isCurrent()) { "OCR model installation session is no longer current" }
+        }
+        ensureCurrent()
+        // Keep each pinned model set in its own directory. Updating artifacts
+        // one-by-one in a shared directory could leave a mixed bundle after a
+        // process interruption between atomic file replacements.
+        val bundleFingerprint = MessageDigest.getInstance("SHA-256")
+            .digest(listOf(detector.sha256, arabicRecognizer.sha256, recognizerConfig.sha256)
+                .joinToString(":").toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        val directory = File(
+            context.applicationContext.filesDir,
+            "ocr/paddle-arabic/bundle-$bundleFingerprint"
+        ).apply {
             if (!exists() && !mkdirs()) error("تعذر إنشاء مجلد نماذج OCR")
         }
 
-        val detectorFile = installArtifact(directory, detector)
-        val recognizerFile = installArtifact(directory, arabicRecognizer)
-        val configurationFile = installArtifact(directory, recognizerConfig)
-        InstalledModels(
+        val detectorFile = installArtifact(directory, detector, ::ensureCurrent)
+        val recognizerFile = installArtifact(directory, arabicRecognizer, ::ensureCurrent)
+        val configurationFile = installArtifact(directory, recognizerConfig, ::ensureCurrent)
+        ensureCurrent()
+        val installed = InstalledModels(
             detector = detectorFile,
             recognizer = recognizerFile,
             configuration = configurationFile
         )
+        synchronized(bundleLeaseLock) {
+            latestBundleDirectory = directory.canonicalPath
+            cleanupUnusedBundlesLocked(File(context.applicationContext.filesDir, "ocr/paddle-arabic"))
+        }
+        installed
     }
 
-    private suspend fun installArtifact(directory: File, artifact: Artifact): File {
+    private suspend fun installArtifact(
+        directory: File,
+        artifact: Artifact,
+        ensureCurrent: suspend () -> Unit
+    ): File {
+        ensureCurrent()
         val destination = File(directory, artifact.fileName)
         if (destination.isFile && destination.length() in 1L..artifact.maxBytes &&
             sha256(destination) == artifact.sha256
@@ -123,7 +185,7 @@ object ArabicOcrModelInstaller {
                 FileOutputStream(temporary).use { output ->
                     val buffer = ByteArray(BUFFER_BYTES)
                     while (true) {
-                        currentCoroutineContext().ensureActive()
+                        ensureCurrent()
                         val count = input.read(buffer)
                         if (count < 0) break
                         if (count == 0) continue
@@ -148,7 +210,7 @@ object ArabicOcrModelInstaller {
                 error("فشل التحقق من سلامة نموذج OCR (SHA-256)")
             }
 
-            currentCoroutineContext().ensureActive()
+            ensureCurrent()
             Files.move(
                 temporary.toPath(),
                 destination.toPath(),

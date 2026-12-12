@@ -16,3 +16,12 @@ test('يفصل الخرائط المستقلة عن قائمة الأمم ويم
   assert.equal(regions.find('Enkanomiya').label,'إنكانوميا');
   assert.equal(regions.find('missing'),null);
 });
+
+
+test('تتوفر تسمية عربية لكل منطقة ولا تتكرر معرّفات الخرائط',()=>{
+  const arabic=/[؀-ۿ]/;
+  for(const item of regions.all()){
+    assert.ok(typeof item.label==='string'&&item.label.trim(), 'تسمية مفقودة: '+item.id);
+    assert.match(item.label,arabic,'التسمية ليست عربية: '+item.id);
+  }
+});

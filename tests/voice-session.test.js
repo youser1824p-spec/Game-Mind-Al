@@ -40,16 +40,16 @@ test('voice capture is push-to-talk and transcript is not submitted before confi
 });
 
 test('revoking microphone permission cancels capture and discards pending transcript', async () => {
-  let stops = 0;
+  let cancels = 0;
   const session = createVoiceSession({
     captureStart: async () => {},
-    captureStop: async () => { stops += 1; }
+    captureCancel: async () => { cancels += 1; }
   });
 
   await session.grantPermission(true);
   await session.pressToTalk();
   await session.grantPermission(false);
-  assert.equal(stops, 1);
+  assert.equal(cancels, 1);
   assert.equal(session.snapshot().state, STATE.IDLE);
   assert.equal(session.snapshot().permissionGranted, false);
 
@@ -107,4 +107,72 @@ test('speech playback is explicit and can be stopped', async () => {
   await speaking;
   assert.equal(longSpeech.snapshot().state, STATE.IDLE);
   assert.equal(stopCount, 1);
+});
+
+
+test('stopping while microphone startup is pending prevents a stale recording session', async () => {
+  let finishStart;
+  let stops = 0;
+  const session = createVoiceSession({
+    captureStart: () => new Promise(resolve => { finishStart = resolve; }),
+    captureStop: async () => { stops += 1; }
+  });
+  await session.grantPermission(true);
+  const starting = session.pressToTalk();
+  await Promise.resolve();
+  assert.equal(session.snapshot().state, STATE.STARTING);
+  await session.stop();
+  finishStart();
+  await starting;
+  assert.equal(stops, 1);
+  assert.equal(session.snapshot().state, STATE.IDLE);
+});
+
+test('a transcript can only be submitted once while confirmation is pending', async () => {
+  let finishSubmit;
+  let submissions = 0;
+  const session = createVoiceSession({
+    captureStart: async () => {},
+    captureStop: async () => {},
+    submitConfirmedText: () => {
+      submissions += 1;
+      return new Promise(resolve => { finishSubmit = resolve; });
+    }
+  });
+  await session.grantPermission(true);
+  await session.pressToTalk();
+  await session.release();
+  session.receiveTranscript('افحص الحالة');
+  const confirming = session.confirmTranscript(true);
+  await Promise.resolve();
+  assert.equal(session.snapshot().state, STATE.CONFIRMING);
+  await assert.rejects(session.confirmTranscript(true), /تأكيد النص/);
+  assert.equal(submissions, 1);
+  finishSubmit();
+  await confirming;
+  assert.equal(session.snapshot().state, STATE.IDLE);
+});
+
+
+test('revoking permission while microphone startup is pending stops the late capture exactly once', async () => {
+  let finishStart;
+  let stops = 0;
+  const session = createVoiceSession({
+    captureStart: () => new Promise(resolve => { finishStart = resolve; }),
+    captureStop: async () => { stops += 1; }
+  });
+
+  await session.grantPermission(true);
+  const starting = session.pressToTalk();
+  await Promise.resolve();
+  assert.equal(session.snapshot().state, STATE.STARTING);
+
+  await session.grantPermission(false);
+  assert.equal(session.snapshot().state, STATE.IDLE);
+  assert.equal(stops, 0);
+
+  finishStart();
+  await assert.rejects(starting, /سُحب/);
+  assert.equal(stops, 1);
+  assert.equal(session.snapshot().state, STATE.IDLE);
 });

@@ -114,11 +114,15 @@
           ? orderedLines.map(line => line.text).join('\n')
           : (needsArabicCtcReverse ? reverseArabicPrediction(fallbackText) : fallbackText))
       : fallbackText;
+    const capturedAtMs = Number.isSafeInteger(result.capturedAtMs) && result.capturedAtMs >= 0
+      ? result.capturedAtMs
+      : null;
     return {
       text,
       lines: orderedLines,
       script,
-      provider: providerName
+      provider: providerName,
+      ...(capturedAtMs !== null ? { capturedAtMs } : {})
     };
   }
 
@@ -138,7 +142,13 @@
         ...entries.filter(([name]) => name !== preferredName)
       ];
       let lastError;
+      const attemptedProviders = new Set();
       for (const [name, provider] of ordered) {
+        // A single native bridge may be registered under script aliases
+        // (for example latin and arabic). Never run the same backend twice
+        // as a supposed fallback for one frame.
+        if (attemptedProviders.has(provider)) continue;
+        attemptedProviders.add(provider);
         try {
           return normalizeResult(await provider.recognizeLatestFrame(), name);
         } catch (error) {

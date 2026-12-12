@@ -34,3 +34,15 @@ test('Moonshine and Nabra reject manifests for an unexpected pinned revision', (
   assert.ok(provider.includes('manifest.optString("revision") == "00c1062f1b70e4da96658486f4fd79552d8bc22b"'));
   assert.ok(nabra.includes('manifest.optString("revision") == NABRA_REVISION'));
 });
+
+
+test('voice package installation serializes writers and atomically preserves the previous verified package', () => {
+  const installer = read('android/app/src/main/java/ai/gamemind/voice/ArabicVoiceModelInstaller.kt');
+  assert.ok(installer.includes('private val installMutex = Mutex()'));
+  assert.match(installer, /suspend fun install[\s\S]*?installMutex\.withLock/);
+  assert.ok(installer.includes('currentCoroutineContext().ensureActive()'));
+  assert.ok(installer.includes('writeSynced(File(staging, "model-manifest.json")'));
+  assert.ok(installer.includes('StandardCopyOption.ATOMIC_MOVE'));
+  assert.ok(installer.includes('if (previousMoved && backup.exists() && !destination.exists())'));
+  assert.ok(installer.includes('staging.deleteRecursively()'));
+});

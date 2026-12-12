@@ -26,17 +26,50 @@ import java.util.UUID
 class GameMindModelManager private constructor(context: Context) {
     private val appContext = context.applicationContext
     private val loadMutex = Mutex()
+    // Shared by model/projector loading and all inference calls through the native bridge.
+    internal val engineOperationMutex = Mutex()
 
     @Volatile
     private var engine: InferenceEngine? = null
+    @Volatile
     private var activeModelFile: File? = null
+
+    // Read by the WebView bridge thread while imports run on Dispatchers.IO.
+    @Volatile
     private var activeProjectorFile: File? = null
+
+    // A failed native projector replacement makes the loaded projector state
+    // uncertain; keep the previous file but never advertise it as ready.
+    @Volatile
+    private var projectorReady = false
+
+    /**
+     * Removes abandoned imports left by a process interruption while preserving
+     * the model and projector currently referenced by this process.
+     * Called only while loadMutex is held.
+     */
+    private fun cleanupAbandonedImports(directory: File) {
+        // Canonical paths avoid treating the same active file as abandoned when
+        // the directory or file path is represented through a different alias.
+        val activeFiles = setOfNotNull(
+            activeModelFile?.let { runCatching { it.canonicalPath }.getOrNull() },
+            activeProjectorFile?.let { runCatching { it.canonicalPath }.getOrNull() }
+        )
+        directory.listFiles()?.forEach { file ->
+            val isManagedImport = file.name.matches(Regex("(model|mmproj)-[A-Fa-f0-9-]+\\.gguf"))
+            val canonicalPath = runCatching { file.canonicalPath }.getOrNull()
+            if (isManagedImport && canonicalPath != null && canonicalPath !in activeFiles) {
+                runCatching { file.delete() }
+            }
+        }
+    }
 
     suspend fun loadFromUri(uri: Uri): InferenceEngine = loadMutex.withLock {
         withContext(Dispatchers.IO) {
             val modelsDirectory = File(appContext.filesDir, "models").apply {
                 if (!exists() && !mkdirs()) error("تعذر إنشاء مجلد النماذج")
             }
+            cleanupAbandonedImports(modelsDirectory)
             val modelFile = File(modelsDirectory, "model-" + UUID.randomUUID() + ".gguf")
 
             try {
@@ -76,29 +109,32 @@ class GameMindModelManager private constructor(context: Context) {
                     AiChat.getInferenceEngine(appContext)
                 }.also { engine = it }
 
-                // Recover from a prior loaded model or a failed native load.
-                when (activeEngine.state.value) {
-                    is InferenceEngine.State.ModelReady,
-                    is InferenceEngine.State.Error -> activeEngine.cleanUp()
-                    else -> Unit
-                }
-
-                // The native library initializes asynchronously.
-                val readyState = withTimeout(120_000) {
-                    activeEngine.state.first { state ->
-                        state is InferenceEngine.State.Initialized ||
-                            state is InferenceEngine.State.Error
+                engineOperationMutex.withLock {
+                    // Recover from a prior loaded model or a failed native load.
+                    when (activeEngine.state.value) {
+                        is InferenceEngine.State.ModelReady,
+                        is InferenceEngine.State.Error -> activeEngine.cleanUp()
+                        else -> Unit
                     }
-                }
-                if (readyState is InferenceEngine.State.Error) throw readyState.exception
 
-                activeEngine.loadModel(modelFile.absolutePath)
-                activeModelFile?.takeIf { it != modelFile }?.delete()
-                activeModelFile = modelFile
-                // Loading a different text model invalidates the previous mmproj context.
-                activeProjectorFile?.delete()
-                activeProjectorFile = null
-                activeEngine
+                    // The native library initializes asynchronously.
+                    val readyState = withTimeout(120_000) {
+                        activeEngine.state.first { state ->
+                            state is InferenceEngine.State.Initialized ||
+                                state is InferenceEngine.State.Error
+                        }
+                    }
+                    if (readyState is InferenceEngine.State.Error) throw readyState.exception
+
+                    activeEngine.loadModel(modelFile.absolutePath)
+                    activeModelFile?.takeIf { it != modelFile }?.delete()
+                    activeModelFile = modelFile
+                    // Loading a different text model invalidates the previous mmproj context.
+                    activeProjectorFile?.delete()
+                    activeProjectorFile = null
+                    projectorReady = false
+                    activeEngine
+                }
             } catch (error: Exception) {
                 modelFile.delete()
                 throw error
@@ -119,6 +155,7 @@ class GameMindModelManager private constructor(context: Context) {
             val modelsDirectory = File(appContext.filesDir, "models").apply {
                 if (!exists() && !mkdirs()) error("تعذر إنشاء مجلد النماذج")
             }
+            cleanupAbandonedImports(modelsDirectory)
             val candidate = File(modelsDirectory, "mmproj-" + UUID.randomUUID() + ".gguf")
             try {
                 val input = appContext.contentResolver.openInputStream(uri)
@@ -146,10 +183,20 @@ class GameMindModelManager private constructor(context: Context) {
                         "الملف المحدد ليس ملف GGUF صالحاً"
                     }
                 }
-                activeEngine.loadVisionProjector(candidate.absolutePath)
-                activeProjectorFile?.takeIf { it != candidate }?.delete()
-                activeProjectorFile = candidate
-                candidate
+                engineOperationMutex.withLock {
+                    // The text model may have changed while the projector file was being copied.
+                    check(activeEngine.state.value is InferenceEngine.State.ModelReady) {
+                        "يجب أن يكون النموذج النصي جاهزاً قبل تحميل mmproj"
+                    }
+                    // Fail closed before entering native code: if loading throws,
+                    // the previous projector file remains on disk but is not reported ready.
+                    projectorReady = false
+                    activeEngine.loadVisionProjector(candidate.absolutePath)
+                    activeProjectorFile?.takeIf { it != candidate }?.delete()
+                    activeProjectorFile = candidate
+                    projectorReady = true
+                    candidate
+                }
             } catch (error: Exception) {
                 candidate.delete()
                 throw error
@@ -157,7 +204,8 @@ class GameMindModelManager private constructor(context: Context) {
         }
     }
 
-    fun currentVisionProjector(): File? = activeProjectorFile?.takeIf { it.exists() }
+    fun currentVisionProjector(): File? =
+        activeProjectorFile?.takeIf { projectorReady && it.exists() }
 
     fun currentEngine(): InferenceEngine? = engine
 

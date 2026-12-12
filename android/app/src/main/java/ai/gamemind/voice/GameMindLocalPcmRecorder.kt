@@ -85,8 +85,8 @@ class GameMindLocalPcmRecorder(context: Context) : AutoCloseable {
         check(worker != null) { "لا يوجد تسجيل صوتي نشط" }
         running.set(false)
         recorder?.let { audio ->
+            // Stop unblocks AudioRecord.read(); release only after the worker has joined.
             runCatching { audio.stop() }
-            runCatching { audio.release() }
         }
         val thread = worker
         try {
@@ -103,8 +103,8 @@ class GameMindLocalPcmRecorder(context: Context) : AutoCloseable {
     fun cancel() = synchronized(lock) {
         running.set(false)
         recorder?.let { audio ->
+            // Stop unblocks AudioRecord.read(); release only after the worker has joined.
             runCatching { audio.stop() }
-            runCatching { audio.release() }
         }
         val thread = worker
         try {

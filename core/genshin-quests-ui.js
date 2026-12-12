@@ -3,20 +3,27 @@
   const store=window.GenshinQuests.createGenshinQuestStore({storage:window.localStorage});
   const $=id=>document.getElementById(id);
   const esc=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-  const labels={archon:'رئيسية (Archon)',world:'عالمية (World)',story:'قصص الشخصيات',hangout:'لقاءات (Hangout)',commission:'تكليف يومي',unclassified:'غير مصنفة — تحتاج مراجعة'};
-  function statusText(status){return status==='done'?'مكتملة':status==='skipped'?'متخطاة':'قيد الانتظار';}
+  const localization=window.GenshinLocalization||null;
+  const labels={archon:'مهمة رئيسية',world:'مهمة عالمية',story:'قصة شخصية',hangout:'لقاء',commission:'تكليف يومي',unclassified:'غير مصنفة — تحتاج مراجعة'};
+  function translate(space,key,fallback){
+    if(typeof window.translateGenshinContent==='function')return window.translateGenshinContent(space,key,fallback);
+    return localization?localization.translate(space,key,fallback):fallback;
+  }
+  function statusText(status){return translate('questStatus',status,status==='done'?'مكتملة':status==='skipped'?'متخطاة':'قيد الانتظار');}
+  function regionText(region){return region?translate('region',region,region):'منطقة غير محددة';}
+  function typeText(type){return translate('questType',type,labels[type]||type);}
   function render(){
     const filters={type:$('genshinQuestTypeFilter').value};
     const records=store.list(filters.type?filters:{});
     const stats=store.stats(filters.type?filters:{});
     $('genshinQuestSummary').textContent=stats.total+' مهمة · '+stats.done+' مكتملة · '+stats.pending+' متبقية · '+stats.percent+'%';
     $('genshinQuestList').innerHTML=records.length?records.map(item=>
-      '<article class="manager-card"><b>'+esc(item.title)+'</b><p>'+esc(labels[item.type])+' · '+esc(item.chapter||'بلا فصل محدد')+' · '+esc(item.region||'منطقة غير محددة')+' · '+statusText(item.status)+'</p>'+
+      '<article class="manager-card"><b>'+esc(item.title)+'</b><p>'+esc(typeText(item.type))+' · '+esc(item.chapter||'بلا فصل محدد')+' · '+esc(regionText(item.region))+' · '+statusText(item.status)+'</p>'+
       (item.series?'<p>السلسلة: '+esc(item.series)+'</p>':'')+
       (item.prerequisiteIds.length?'<p>المتطلبات: '+esc(item.prerequisiteIds.join('، '))+'</p>':'')+
       '<p>المصدر: '+esc(item.source)+'</p>'+
       (item.sourceUrl?'<p><a href="'+esc(item.sourceUrl)+'" target="_blank" rel="noopener noreferrer">فتح المرجع</a></p>':'')+
-      '<label class="manager-field">تحديد النوع بعد المراجعة</label><select class="manager-input" data-quest-classify="'+esc(item.id)+'">'+[['unclassified','غير مصنفة'],['archon','رئيسية'],['world','عالمية'],['story','قصص شخصيات'],['hangout','لقاءات'],['commission','تكليف يومي']].map(([value,label])=>'<option value="'+value+'"'+(item.type===value?' selected':'')+'>'+label+'</option>').join('')+'</select>'+
+      '<label class="manager-field">تحديد النوع بعد المراجعة</label><select class="manager-input" data-quest-classify="'+esc(item.id)+'">'+[['unclassified','غير مصنفة'],['archon','رئيسية'],['world','عالمية'],['story','قصص الشخصيات'],['hangout','لقاءات'],['commission','تكليف يومي']].map(([value,label])=>'<option value="'+value+'"'+(item.type===value?' selected':'')+'>'+label+'</option>').join('')+'</select>'+
       '<div class="manager-actions"><button class="small-btn" data-quest-status="'+esc(item.id)+'" data-next="'+(item.status==='pending'?'done':item.status==='done'?'skipped':'pending')+'">تغيير الحالة</button><button class="small-btn reject" data-quest-remove="'+esc(item.id)+'">حذف</button></div></article>'
     ).join(''):'<div class="empty">لا توجد مهام موثقة في الفهرس بعد. أضف مهمة مع مرجعها؛ لا يضيف التطبيق بيانات تخمينية.</div>';
   }

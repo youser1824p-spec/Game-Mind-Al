@@ -40,11 +40,16 @@ class SherpaArabicNabraEngine(context: Context) : ArabicTtsEngine {
                     text = "",
                     config = GenerationConfig(sid = NABRA_SPEAKER_ID, speed = NORMAL_SPEED, phonemeCodepoints = arrayOf(phonemes))
                 )
-                if (stopRequested) break
-                require(audio.samples.isNotEmpty() && audio.sampleRate == EXPECTED_SAMPLE_RATE) {
-                    "بيانات الصوت الناتجة لا تطابق إعداد Nabra المتوقع"
+                try {
+                    if (stopRequested) break
+                    require(audio.samples.isNotEmpty() && audio.sampleRate == EXPECTED_SAMPLE_RATE) {
+                        "بيانات الصوت الناتجة لا تطابق إعداد Nabra المتوقع"
+                    }
+                    playSamples(audio.samples, audio.sampleRate)
+                } finally {
+                    // Generated speech samples are temporary; clear them even on stop or failure.
+                    audio.samples.fill(0f)
                 }
-                playSamples(audio.samples, audio.sampleRate)
             }
         }
     }
@@ -104,10 +109,16 @@ class SherpaArabicNabraEngine(context: Context) : ArabicTtsEngine {
             while (offset < samples.size && !stopRequested) {
                 val count = minOf(PCM_CHUNK_SAMPLES, samples.size - offset)
                 val pcm = ShortArray(count)
-                for (i in 0 until count) pcm[i] = (samples[offset + i].coerceIn(-1f, 1f) * Short.MAX_VALUE).toInt().toShort()
-                val written = track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
-                check(written > 0 || stopRequested) { "فشلت كتابة عينات الصوت" }
-                if (written > 0) offset += written
+                try {
+                    for (i in 0 until count) {
+                        pcm[i] = (samples[offset + i].coerceIn(-1f, 1f) * Short.MAX_VALUE).toInt().toShort()
+                    }
+                    val written = track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+                    check(written > 0 || stopRequested) { "فشلت كتابة عينات الصوت" }
+                    if (written > 0) offset += written
+                } finally {
+                    pcm.fill(0)
+                }
             }
             while (!stopRequested && track.playbackHeadPosition < samples.size) Thread.sleep(12)
         } finally {
