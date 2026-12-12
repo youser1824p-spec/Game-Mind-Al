@@ -23,7 +23,8 @@ const calibration = {
 
 test('requires explicit complete landscape calibration with a valid viewport ratio', () => {
   assert.equal(validateCalibration(calibration), true);
-  assert.equal(validateCalibration(({ viewportAspectRatio, ...rest }) => rest)(calibration), false);
+  const { viewportAspectRatio, ...withoutRatio } = calibration;
+  assert.equal(validateCalibration(withoutRatio), false);
   assert.equal(validateCalibration({ ...calibration, viewportAspectRatio: 1 }), false);
   assert.equal(validateCalibration({ ...calibration, viewportAspectRatio: NaN }), false);
   assert.equal(compile({ type: 'tap_button', button: 'attack' }, null).accepted, false);
@@ -237,8 +238,8 @@ test('blocks traversal movement when frame evidence is stale, mismatched, or sta
     'traversal_stamina_reserve_insufficient_or_uncertain');
   assert.equal(compile({ type: 'move_vector', x: 0, y: -1, traversalContext: { ...safe, staminaTrend: 'decreasing' } }, calibration, options).accepted, false);
   assert.equal(compile({ type: 'move_vector', x: 0, y: -1, traversalContext: { ...safe, state: 'unknown' } }, calibration, options).accepted, false);
-  assert.equal(require('../core/genshin-touch-actions').assessTraversalSafety(null, options).accepted, true);
-  assert.equal(require('../core/genshin-touch-actions').assessTraversalSafety(null, { ...options, requireTraversal: true }).accepted, false);
+  assert.equal(require('../core/genshin-touch-actions').assessTraversalSafety(null, { ...options, requireTraversal: false }).accepted, true);
+  assert.equal(require('../core/genshin-touch-actions').assessTraversalSafety(null, options).accepted, false);
 });
 
 test('keeps ordinary calibrated movement unchanged when no traversal state is reported', () => {
